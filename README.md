@@ -1,4 +1,4 @@
-# HardMonotonicRiskNet: 硬单调因果解耦信贷风控跨期预测系统
+# HardMonotonicRiskNet: A Cross-Horizon 1 Monotonically Constrained Expert System for Credit Risk Assessment
 
 ## 1. 环境准备
 
