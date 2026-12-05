@@ -1,15 +1,14 @@
 # HardMonotonicRiskNet: A Cross-Horizon 1 Monotonically Constrained Expert System for Credit Risk Assessment
 
-## 1. 环境准备
+## 1. Environment Setup
 
 ```bash
 pip install -r requirements.txt
 ```
-*(若在 Mac Apple Silicon 芯片上使用 Metal 加速，可按需安装 `pip install jax-mps`)*
-
+*(For Metal acceleration on Apple Silicon Macs, optionally run `pip install jax-mps`.)*
 ---
 
-## 2. 核心实验与基准评测运行命令
+## 2. Core Experiments and Benchmark Evaluation
 
 ## Lending Club
 python3.12 main.py --tune-hgbdt --tune-n-iter 100
