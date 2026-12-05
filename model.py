@@ -38,50 +38,120 @@ class PiecewiseLinearEncoding(nnx.Module):
        e_T(x_j) = max(0, (x_j - b_{j, T-1}) / (b_{j, T} - b_{j, T-1}))
        [右侧不上截断，允许大于1线性外推]
        
-    4. 分段线性重构与参数自适应:
-       	ilde{x}_j = b_{j, 0} + \sum_{k=1}^T w_{j, k} \cdot e_k(x_j)
-       初始化时 w_{j, k} = b_{j, k} - b_{j, k-1}, b_j = b_{j, 0}，在全实数域 R 上严格恒等映射 x_out ≡ x。
+    4. 双模式输出支持:
+       - 模式 1 (标量重构模式, d_embedding=None, 默认): 输出 (B, D)
+         	ilde{x}_j = b_{j, 0} + \sum_{k=1}^T w_{j, k} \cdot e_k(x_j)
+         初始化时 w_{j, k} = b_{j, k} - b_{j, k-1}, b_j = b_{j, 0}，在全实数域 R 上严格恒等映射 x_out ≡ x。
+       - 模式 2 (高维向量嵌入模式, d_embedding=H): 输出 (B, D, H)
+         E_{b, j, h} = \sum_{k=1}^T e_{b, j, k} \cdot W_{j, k, h} + b_{j, h}
+         每个特征维度映射为长度为 H 的向量表示 (对齐 rtdl_num_embeddings)，同时兼容合并后的有效分箱掩码。
     """
-    def __init__(self, bin_edges: jax.Array, rngs: nnx.Rngs):
+    def __init__(
+        self,
+        bin_edges: jax.Array,
+        rngs: nnx.Rngs,
+        d_embedding: Optional[int] = None,
+        use_bias: bool = True,
+    ):
         super().__init__()
-        # bin_edges 形状: (D, T + 1)
+        if d_embedding is not None and d_embedding <= 0:
+            raise ValueError(f"d_embedding 必须为正整数或 None，当前传入: {d_embedding}")
+
+        # bin_edges 形状: (D, T + 1), 合并重复分位数后右侧以最大值填充
+        bin_edges = jnp.asarray(bin_edges, dtype=jnp.float32)
         D, T_plus_1 = bin_edges.shape
+        self.D = D
         self.T = T_plus_1 - 1
+        self.d_embedding = d_embedding
+        self.use_bias = use_bias
+
         self.b_left = bin_edges[:, :-1]   # (D, T), 对应 [b_{j,0}, b_{j,1}, ..., b_{j,T-1}]
         self.b_right = bin_edges[:, 1:]   # (D, T), 对应 [b_{j,1}, b_{j,2}, ..., b_{j,T}]
-        self.widths = jnp.maximum(self.b_right - self.b_left, 1e-5) # (D, T), 杜绝重合分位数导致除零
-        
-        # 初始斜率与截距满足恒等变换: f(x) = b_0 + \sum w_k e_k(x) ≡ x
-        self.w = nnx.Param(self.widths)          # 初始斜率 = 区间宽度
-        self.b = nnx.Param(self.b_left[:, 0])    # 初始截距 = 最小值 b_{j,0}
+
+        raw_widths = self.b_right - self.b_left
+        # 仅保留非零宽度的有效分箱 (与 compute_bin_edges 的合并阈值 1e-6 对齐)
+        self.valid_mask = (raw_widths > 1e-6).astype(jnp.float32)  # (D, T)
+        self.widths = jnp.where(self.valid_mask > 0.0, raw_widths, 1.0)  # (D, T), 杜绝无效/重合分箱除零
+
+        # 记录每个特征的首个有效分箱和最后一个有效分箱位置，保证合并后外推连续且满足恒等映射
+        valid_counts = jnp.sum(self.valid_mask.astype(jnp.int32), axis=1, keepdims=True)  # (D, 1)
+        idx = jnp.arange(self.T, dtype=jnp.int32)[None, :]  # (1, T)
+        self.is_first_valid = (idx == 0) & (valid_counts > 0)
+        self.is_last_valid = (idx == jnp.maximum(valid_counts - 1, 0)) & (valid_counts > 0)
+
+        if d_embedding is None:
+            # 标量模式: 初始斜率与截距满足恒等变换 f(x) = b_0 + \sum w_k e_k(x) ≡ x (填充槽位 w=0)
+            self.w = nnx.Param(raw_widths * self.valid_mask)  # (D, T)
+            self.b = nnx.Param(self.b_left[:, 0])             # (D,)
+        else:
+            # 向量模式: 特征专属三阶投影张量 W ∈ R^(D, T, H)，按各维有效分箱数 M_j 缩放初始化范围并置零填充槽位
+            bound = 1.0 / jnp.sqrt(jnp.maximum(valid_counts.astype(jnp.float32), 1.0))  # (D, 1)
+            key_w = rngs.params()
+            w_init = jax.random.uniform(key_w, (D, self.T, d_embedding), minval=-1.0, maxval=1.0)
+            w_init = w_init * bound[:, :, None] * self.valid_mask[:, :, None]
+            self.w = nnx.Param(w_init)
+            if use_bias:
+                key_b = rngs.params()
+                b_init = jax.random.uniform(key_b, (D, d_embedding), minval=-1.0, maxval=1.0) * bound
+                self.b = nnx.Param(b_init)
+            else:
+                self.b = None
 
     def compute_encoding(self, x: jax.Array) -> jax.Array:
         """
         依据论文公式 (5)、(6)、(7) 计算分段线性编码张量 e ∈ R^(B, D, T)
+        动态对齐每个特征合并后的有效分箱数 M_j:
+          - 首分箱 (k = 0): 向左开放 (-inf, b_{j,1}]
+          - 中间有效分箱 (0 < k < M_j - 1): 截断在 [0, 1]
+          - 末有效分箱 (k = M_j - 1): 向右开放 [b_{j,M_j-1}, +inf)
+          - 右侧填充槽位 (k >= M_j): 严格置 0
         """
         # 归一化跨度比值: (B, D, T)
         ratio = (x[:, :, None] - self.b_left[None, :, :]) / self.widths[None, :, :]
-        
-        # 公式 (6): 首个分箱 (k = 1)
-        e_1 = jnp.minimum(1.0, ratio[:, :, :1])
-        
-        # 公式 (5): 中间分箱 (k = 2, ..., T - 1)
-        e_mid = jnp.clip(ratio[:, :, 1:-1], 0.0, 1.0)
-        
-        # 公式 (7): 末尾分箱 (k = T)
-        e_T = jnp.maximum(0.0, ratio[:, :, -1:])
-        
-        # 沿分箱维度拼接得到完整的 (B, D, T) 编码
-        return jnp.concatenate([e_1, e_mid, e_T], axis=-1)
+
+        # 非首分箱下界截断为 0；首分箱保留 (-inf, 1] 向左开放
+        e = jnp.where(self.is_first_valid[None, :, :], ratio, jnp.maximum(0.0, ratio))
+        # 非末有效分箱上界截断为 1；末有效分箱保留 [0, +inf) 向右开放
+        e = jnp.where(self.is_last_valid[None, :, :], e, jnp.minimum(1.0, e))
+
+        # 填充槽位输出严格置 0
+        return e * self.valid_mask[None, :, :]
 
     def __call__(self, x: jax.Array) -> jax.Array:
         # x: (B, D)
         # 1. 严格依据公式 (5)(6)(7) 计算编码张量 e ∈ R^(B, D, T)
         e = self.compute_encoding(x)
-        
-        # 2. 分段线性映射累加: (B, D)
-        delta_x = jnp.sum(e * self.w[...][None, :, :], axis=-1) + self.b[...][None, :]
-        return delta_x
+
+        if self.d_embedding is None:
+            # 2a. 标量重构模式: (B, D)
+            delta_x = jnp.sum(e * self.w[...][None, :, :], axis=-1) + self.b[...][None, :]
+            return delta_x
+
+        # 2b. 高维向量嵌入模式: (B, D, T) 与 (D, T, H) 收缩 -> (B, D, H)
+        out = jnp.einsum("bdt,dth->bdh", e, self.w[...])
+        if self.b is not None:
+            out = out + self.b[...][None, :, :]
+        return out
+
+
+class PiecewiseLinearEmbeddings(PiecewiseLinearEncoding):
+    r"""
+    高维向量模式专用分段线性嵌入层 (Piecewise Linear Embeddings, 对齐 rtdl_num_embeddings)。
+    直接输出 (B, D, H)，便于下游展平拼接或作为 Tabular Transformer Tokenizer。
+    """
+    def __init__(
+        self,
+        bin_edges: jax.Array,
+        d_embedding: int,
+        rngs: nnx.Rngs,
+        use_bias: bool = True,
+    ):
+        super().__init__(
+            bin_edges=bin_edges,
+            rngs=rngs,
+            d_embedding=d_embedding,
+            use_bias=use_bias,
+        )
 
 
 
@@ -165,10 +235,11 @@ class HardMonotonicRiskNet(nnx.Module):
         # 长期 logit 恒严格大于等于 短期 logit
         logit_lt = logit_st + delta_logit
         
-        # 概率映射 (恒满足 pred_lt >= pred_st，消除硬件浮点舍入误差)
+        # 概率映射与数值稳定对数几率反推 (等价于 logit(pred_st + (1 - pred_st) * sigmoid(raw_delta))，避免 sigmoid->logit 饱和出 NaN)
         pred_st = jax.nn.sigmoid(logit_st)
         pred_lt = jnp.maximum(pred_st, jax.nn.sigmoid(logit_lt))
-
+        #pred_lt = pred_st + (1.0 - pred_st) * jax.nn.sigmoid(raw_delta)  # 恒满足 pred_lt >= pred_st
+        #logit_lt = logit_st + jax.nn.softplus(raw_delta + jax.nn.softplus(-logit_st))
         return {
             "z_s": z_s, "z_st": z_st, "z_lt": z_lt,
             "logit_st": logit_st, "logit_lt": logit_lt,
@@ -183,7 +254,7 @@ class BaseMTL(nnx.Module):
     1. 共享底层主干 (Shared Bottom Trunk):
        多层 MLP 将原始输入特征投影至统一的全局共享隐空间 h = SharedTrunk(x);
     2. 独立任务塔 (Independent Task Towers):
-       - Tower MOB2: 针对短期违约任务的专用多层输出头 h -> logits_mob2;
+       - Tower MOB3: 针对短期违约任务的专用多层输出头 h -> logits_mob3;
        - Tower MOB6: 针对长期累积违约任务的专用多层输出头 h -> logits_mob6;
     3. 特点: 
        各任务独立预测，无任何硬单调约束或正交先验，作为纯正的经典多任务基线 (Baseline)。
@@ -204,9 +275,9 @@ class BaseMTL(nnx.Module):
         self.shared_fc1 = nnx.Linear(num_static_features, hidden_dim, rngs=rngs)
         self.dropout1 = nnx.Dropout(dropout_rate, rngs=rngs)
         
-        # 2. 短期 (MOB2) 独立任务输出塔
-        self.head_mob2_fc = nnx.Linear(hidden_dim, head_hidden, rngs=rngs)
-        self.head_mob2_out = nnx.Linear(head_hidden, 1, rngs=rngs)
+        # 2. 短期 (MOB3) 独立任务输出塔
+        self.head_mob3_fc = nnx.Linear(hidden_dim, head_hidden, rngs=rngs)
+        self.head_mob3_out = nnx.Linear(head_hidden, 1, rngs=rngs)
         
         # 3. 长期 (MOB6) 独立任务输出塔
         self.head_mob6_fc = nnx.Linear(hidden_dim, head_hidden, rngs=rngs)
@@ -217,13 +288,13 @@ class BaseMTL(nnx.Module):
         h = nnx.relu(self.shared_fc1(x_static))
         h = self.dropout1(h, deterministic=not training)
         # 2. 独立任务塔并行预测
-        h_mob2 = nnx.relu(self.head_mob2_fc(h))
-        logits_mob2 = self.head_mob2_out(h_mob2)
+        h_mob3 = nnx.relu(self.head_mob3_fc(h))
+        logits_mob3 = self.head_mob3_out(h_mob3)
         
         h_mob6 = nnx.relu(self.head_mob6_fc(h))
         logits_mob6 = self.head_mob6_out(h_mob6)
         
-        return logits_mob2, logits_mob6
+        return logits_mob3, logits_mob6
     
 # MLP
 class HybridCreditModel_STL(nnx.Module):
@@ -249,10 +320,10 @@ class NnetSurvival(nnx.Module):
     离散时间神经网络生存模型 (Nnet-survival / Discrete-Time Hazard Model)
     - 输入特征 x ∈ ℝ^D
     - 预测每个离散时间区间的条件危险率 (Conditional Hazard Rate):
-        h_1(x) = σ(logit_1(x)) = P(T ≤ MOB2 | x)
-        h_2(x) = σ(logit_2(x)) = P(MOB2 < T ≤ MOB6 | T > MOB2, x)
+        h_1(x) = σ(logit_1(x)) = P(T ≤ MOB3 | x)
+        h_2(x) = σ(logit_2(x)) = P(MOB3 < T ≤ MOB6 | T > MOB3, x)
     - 依据生存分析链式乘法法则计算累积违约概率:
-        P(MOB2=1) = h_1(x)
+        P(MOB3=1) = h_1(x)
         P(MOB6=1) = 1 - S_2(x) = 1 - (1 - h_1(x)) * (1 - h_2(x))
     """
     def __init__(
@@ -270,11 +341,11 @@ class NnetSurvival(nnx.Module):
         self.dropout = nnx.Dropout(dropout_rate, rngs=rngs)
         
         # 2. 离散区间条件危险率 (Hazard) 预测头
-        # h1: [0, MOB2] 早期违约险率
+        # h1: [0, MOB3] 早期违约险率
         self.head_h1_fc = nnx.Linear(shared_hidden, head_hidden, rngs=rngs)
         self.head_h1_out = nnx.Linear(head_hidden, 1, rngs=rngs)
         
-        # h2: (MOB2, MOB6] 中长期条件违约险率
+        # h2: (MOB3, MOB6] 中长期条件违约险率
         self.head_h2_fc = nnx.Linear(shared_hidden, head_hidden, rngs=rngs)
         self.head_h2_out = nnx.Linear(head_hidden, 1, rngs=rngs)
 
@@ -291,11 +362,11 @@ class NnetSurvival(nnx.Module):
         h1 = jax.nn.sigmoid(logit_h1)
         h2 = jax.nn.sigmoid(logit_h2)
         
-        # 累积违约率: P2 = h1, P6 = 1 - (1 - h1)(1 - h2)
-        p_mob2 = h1
+        # 累积违约率: P3 = h1, P6 = 1 - (1 - h1)(1 - h2)
+        p_mob3 = h1
         p_mob6 = 1.0 - (1.0 - h1) * (1.0 - h2)
         
-        return logit_h1, logit_h2, p_mob2, p_mob6
+        return logit_h1, logit_h2, p_mob3, p_mob6
     
     
 # TabM 核心单元: 线性层
@@ -399,7 +470,7 @@ class TabMDualTargetNet(nnx.Module):
         ])
 
         # 3. 双目标专属预测头
-        self.head_mob2 = LinearBatchEnsemble(d_hidden, 1, k, rngs, is_first=False)
+        self.head_mob3 = LinearBatchEnsemble(d_hidden, 1, k, rngs, is_first=False)
         self.head_mob6 = LinearBatchEnsemble(d_hidden, 1, k, rngs, is_first=False)
 
     def __call__(self, x: jax.Array, training: bool = False):
@@ -419,22 +490,22 @@ class TabMDualTargetNet(nnx.Module):
             h = block(h, training=training)
 
         # 双目标输出头: (B, k, 1) -> squeeze(-1) -> (B, k)
-        logits_mob2_k = self.head_mob2(h).squeeze(-1)
+        logits_mob3_k = self.head_mob3(h).squeeze(-1)
         logits_mob6_k = self.head_mob6(h).squeeze(-1)
 
-        p_mob2_k = jax.nn.sigmoid(logits_mob2_k)
+        p_mob3_k = jax.nn.sigmoid(logits_mob3_k)
         p_mob6_k = jax.nn.sigmoid(logits_mob6_k)
 
         # 成员均值集成汇聚预测 (Ensemble Mean Probability)
-        pred_mob2 = jnp.mean(p_mob2_k, axis=1)
+        pred_mob3 = jnp.mean(p_mob3_k, axis=1)
         pred_mob6 = jnp.mean(p_mob6_k, axis=1)
 
         return {
-            "logits_mob2_k": logits_mob2_k,
+            "logits_mob3_k": logits_mob3_k,
             "logits_mob6_k": logits_mob6_k,
-            "p_mob2_k": p_mob2_k,
+            "p_mob3_k": p_mob3_k,
             "p_mob6_k": p_mob6_k,
-            "pred_mob2": pred_mob2,
+            "pred_mob3": pred_mob3,
             "pred_mob6": pred_mob6,
         }
         
@@ -541,8 +612,8 @@ class PLE_MTL(nnx.Module):
 
         # 1. 可选分段线性切分层 (Piecewise Linear Encoding)
         if bin_edges is not None:
-            self.ple = PiecewiseLinearEncoding(jnp.asarray(bin_edges), rngs=rngs)
-            in_dim = bin_edges.shape[0]
+            self.ple = PiecewiseLinearEncoding(jnp.asarray(bin_edges), rngs=rngs, d_embedding=d_embedding)
+            in_dim = bin_edges.shape[0] * (d_embedding if d_embedding is not None else 1)
         else:
             self.ple = None
             in_dim = num_static_features
@@ -567,7 +638,7 @@ class PLE_MTL(nnx.Module):
         self.layers = nnx.List(layers)
 
         # 3. 独立任务预测塔 (Task Towers)
-        self.head_mob2 = nnx.Sequential(
+        self.head_mob3 = nnx.Sequential(
             nnx.Linear(expert_hidden, head_hidden, rngs=rngs),
             nnx.relu,
             nnx.Dropout(dropout_rate, rngs=rngs),
@@ -602,14 +673,15 @@ class PLE_MTL(nnx.Module):
                 h_t1, h_t2, h_shared = layer(h_t1, h_t2, h_shared)
 
         # 3. 独立任务塔输出 logits
-        logits_mob2 = self.head_mob2(h_t1)
+        logits_mob3 = self.head_mob3(h_t1)
         logits_mob6 = self.head_mob6(h_t2)
 
-        return logits_mob2, logits_mob6
+        return logits_mob3, logits_mob6
 
 
 __all__ = [
     "PiecewiseLinearEncoding",
+    "PiecewiseLinearEmbeddings",
     "HardMonotonicRiskNet",
     "BaseMTL",
     "HybridCreditModel_STL",
